@@ -14,7 +14,7 @@
 
 use std::ffi::OsStr;
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::Path;
 use std::process::ExitCode;
 
 /// Argument type accepted by [`run`].
@@ -106,44 +106,27 @@ fn split_args_on_double_dash(args: Vec<String>) -> (Vec<String>, Vec<String>) {
     (cargo_args, clippy_args)
 }
 
-/// Determine the workspace root directory.
+/// Whether `directory` is the root of its cargo workspace.
 ///
-/// We prefer `CARGO_WORKSPACE_DIR` when it is set (we set it via `.cargo/config.toml`)
-/// because `env!("CARGO_MANIFEST_DIR")` points at this crate's directory.
+/// Answers `false` when cargo finds no workspace, because the inner cargo reports that error itself.
 #[must_use]
-fn workspace_dir() -> PathBuf {
-    let workspace_dir = std::env::var_os("CARGO_WORKSPACE_DIR")
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from);
-
-    if let Some(workspace_dir) = workspace_dir {
-        return workspace_dir;
-    }
-
-    let mut dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    for _ in 0..2 {
-        let Some(parent) = dir.parent() else {
-            return dir;
-        };
-        dir = parent.to_path_buf();
-    }
-
-    dir
+fn is_workspace_root(directory: &Path) -> bool {
+    std::process::Command::new("cargo")
+        .args(["locate-project", "--workspace", "--message-format", "plain"])
+        .current_dir(directory)
+        .output()
+        .is_ok_and(|output| {
+            let manifest_path = String::from_utf8_lossy(&output.stdout);
+            Path::new(manifest_path.trim_end()).parent() == Some(directory)
+        })
 }
 
-/// Convert a process exit code to the range supported by [`ExitCode`].
+/// Convert the exit code of a failed process to the range supported by [`ExitCode`].
+///
+/// Windows reports a crash as a status such as `0xC0000005`, which is negative as an `i32`.
 #[must_use]
 fn exit_code_from_i32(code: i32) -> u8 {
-    match u8::try_from(code) {
-        Ok(code) => code,
-        Err(_err) => {
-            if code < 0 {
-                0
-            } else {
-                255
-            }
-        }
-    }
+    u8::try_from(code).unwrap_or(u8::MAX)
 }
 
 /// Convert a platform-specific exit status into an `ExitCode`.
@@ -165,6 +148,13 @@ fn exit_code_from_status(status: std::process::ExitStatus) -> u8 {
     1
 }
 
+/// Returns the short option in `arg` that takes a value, such as `p` in `-p`, `-pfoo` and `-qp`.
+#[must_use]
+fn short_option(arg: &str) -> Option<char> {
+    let letters = arg.strip_prefix('-')?;
+    letters.chars().find(|letter| !"qrv".contains(*letter))
+}
+
 #[must_use]
 fn detect_flags(user_cargo_args: &[String]) -> DetectedFlags {
     let mut flags = DetectedFlags {
@@ -183,8 +173,14 @@ fn detect_flags(user_cargo_args: &[String]) -> DetectedFlags {
     };
 
     for arg in user_cargo_args {
+        match short_option(arg) {
+            Some('p') => flags.scope.has_package = true,
+            Some('m') => flags.scope.has_manifest_path = true,
+            Some('F') => flags.feature_selection.has_features = true,
+            _ => {}
+        }
         match arg.as_str() {
-            "-p" | "--package" => {
+            "--package" => {
                 flags.scope.has_package = true;
             }
             "--manifest-path" => {
@@ -213,9 +209,6 @@ fn detect_flags(user_cargo_args: &[String]) -> DetectedFlags {
                 if arg.starts_with("--package=") {
                     flags.scope.has_package = true;
                 }
-                if arg.starts_with("-p") && arg.len() > 2 {
-                    flags.scope.has_package = true;
-                }
                 if arg.starts_with("--manifest-path=") {
                     flags.scope.has_manifest_path = true;
                 }
@@ -241,7 +234,7 @@ fn strip_workspace_if_contradictory(
     user_cargo_args: Vec<String>,
     flags: DetectedFlags,
 ) -> Vec<String> {
-    if flags.scope.has_package || flags.scope.has_manifest_path {
+    if flags.scope.has_package {
         return user_cargo_args
             .into_iter()
             .filter(|arg| arg != "--workspace")
@@ -318,7 +311,7 @@ fn build_cargo_clippy_args(
 ///   (`--lib`, `--bin`, `--tests`, etc.), we do not add `--all-targets`.
 ///
 /// - **`--all-features`**: enabled by default unless the user already provided an
-///   explicit feature selection (`--all-features`, `--features`, or
+///   explicit feature selection (`--all-features`, `--features`, `-F`, or
 ///   `--no-default-features`). This keeps `cargo lint` useful without requiring
 ///   explicit feature flags.
 ///
@@ -336,9 +329,8 @@ fn run_cargo_clippy(
 ) -> Result<std::process::ExitStatus, std::io::Error> {
     let (user_cargo_args, user_clippy_args) = split_args_on_double_dash(args);
 
-    let workspace_dir = workspace_dir();
     let is_workspace_root =
-        std::env::current_dir().is_ok_and(|current_dir| current_dir == workspace_dir);
+        std::env::current_dir().is_ok_and(|current_dir| is_workspace_root(&current_dir));
 
     let flags = detect_flags(&user_cargo_args);
 
@@ -478,7 +470,6 @@ fn run_from_string_args(mut args_iter: impl Iterator<Item = String>) -> ExitCode
 /// let code: ExitCode = clippy_shim::run(argv.iter().copied());
 /// # let _ = code;
 /// ```
-#[must_use]
 pub fn run<I, S>(argv: I) -> ExitCode
 where
     I: IntoIterator<Item = S>,
@@ -528,7 +519,7 @@ mod tests {
     fn split_args_without_double_dash() {
         let (cargo, clippy) = split_args_on_double_dash(vec!["--workspace".to_string()]);
         assert_eq!(cargo, vec!["--workspace".to_string()]);
-        assert!(clippy.is_empty());
+        assert_eq!(clippy, Vec::<String>::new());
     }
 
     #[test]
@@ -560,6 +551,47 @@ mod tests {
         let flags = detect_flags(&args);
         let stripped = strip_workspace_if_contradictory(args, flags);
         assert_eq!(count(&stripped, "--workspace"), 0);
+    }
+
+    /// A manifest path names the workspace, so it does not narrow an explicit `--workspace`.
+    #[test]
+    fn keeps_workspace_when_manifest_path_is_present() {
+        let args = vec![
+            "--workspace".to_string(),
+            "--manifest-path=bar/Cargo.toml".to_string(),
+        ];
+        let flags = detect_flags(&args);
+        let stripped = strip_workspace_if_contradictory(args, flags);
+        assert_eq!(count(&stripped, "--workspace"), 1);
+    }
+
+    #[test]
+    fn a_selected_package_is_not_widened_to_the_workspace() {
+        for user_args in [
+            &["--package", "foo"][..],
+            &["-pfoo"],
+            &["-rp", "foo"],
+            &["--manifest-path=bar/Cargo.toml"],
+            &["-m", "bar/Cargo.toml"],
+        ] {
+            let user_args: Vec<String> = user_args.iter().map(ToString::to_string).collect();
+            let flags = detect_flags(&user_args);
+            let out = build_cargo_clippy_args(Vec::new(), user_args, flags, true);
+            assert_eq!(count(&out, "--workspace"), 0, "{out:?}");
+        }
+    }
+
+    #[test]
+    fn asks_cargo_for_the_workspace_root() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        assert!(is_workspace_root(root));
+        assert!(!is_workspace_root(&root.join("src")));
+    }
+
+    #[test]
+    fn crash_status_is_a_failure() {
+        // 0xC0000005, an access violation on Windows.
+        assert_eq!(exit_code_from_i32(-1_073_741_819), 255);
     }
 
     #[test]
@@ -600,9 +632,16 @@ mod tests {
 
     #[test]
     fn does_not_add_all_features_if_user_selected_features() {
-        let user_args = vec!["--features".to_string(), "foo".to_string()];
-        let flags = detect_flags(&user_args);
-        let out = build_cargo_clippy_args(Vec::new(), user_args, flags, true);
-        assert_eq!(count(&out, "--all-features"), 0);
+        for user_args in [
+            &["--features", "foo"][..],
+            &["-F", "foo"],
+            &["-Ffoo"],
+            &["-qF", "foo"],
+        ] {
+            let user_args: Vec<String> = user_args.iter().map(ToString::to_string).collect();
+            let flags = detect_flags(&user_args);
+            let out = build_cargo_clippy_args(Vec::new(), user_args, flags, true);
+            assert_eq!(count(&out, "--all-features"), 0, "{out:?}");
+        }
     }
 }
